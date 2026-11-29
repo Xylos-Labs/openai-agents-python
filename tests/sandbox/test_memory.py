@@ -41,7 +41,7 @@ from agents.items import (
     TResponseOutputItem,
 )
 from agents.result import RunResult, RunResultStreaming
-from agents.run import _sandbox_memory_input
+from agents.run import _sandbox_memory_input, _sandbox_memory_rollout_id
 from agents.run_context import RunContextWrapper
 from agents.sandbox import (
     Manifest,
@@ -54,7 +54,9 @@ from agents.sandbox import (
 from agents.sandbox.capabilities import Memory
 from agents.sandbox.memory.manager import (
     _rollout_file_name_for_rollout_id,
+    _validate_rollout_id,
     get_or_create_memory_generation_manager,
+    to_file_safe_rollout_id,
 )
 from agents.sandbox.memory.phase_one import render_phase_one_prompt
 from agents.sandbox.memory.phase_two import run_phase_two
@@ -132,6 +134,94 @@ def test_rollout_file_name_for_rollout_id_rejects_path_like_ids() -> None:
 def test_rollout_file_name_for_rollout_id_rejects_empty_ids() -> None:
     with pytest.raises(ValueError, match="file-safe ID"):
         _rollout_file_name_for_rollout_id(" ")
+
+
+@pytest.mark.parametrize(
+    "rollout_id",
+    ["my-session", "chat-session.2026_04", "session_1", "a"],
+)
+def test_to_file_safe_rollout_id_keeps_file_safe_ids_unchanged(rollout_id: str) -> None:
+    assert to_file_safe_rollout_id(rollout_id) == rollout_id
+
+
+@pytest.mark.parametrize(
+    ("rollout_id", "expected_prefix"),
+    [
+        ("my:session", "my-session-"),
+        ("user@example", "user-example-"),
+        ("org/team/session", "org-team-session-"),
+    ],
+)
+def test_to_file_safe_rollout_id_maps_unsafe_ids_to_stable_file_safe_ids(
+    rollout_id: str, expected_prefix: str
+) -> None:
+    mapped = to_file_safe_rollout_id(rollout_id)
+    assert mapped != rollout_id
+    assert mapped.startswith(expected_prefix)
+    assert _validate_rollout_id(mapped) == mapped
+    assert to_file_safe_rollout_id(rollout_id) == mapped
+
+
+def test_to_file_safe_rollout_id_maps_distinct_unsafe_ids_to_distinct_ids() -> None:
+    mapped = {
+        to_file_safe_rollout_id(rollout_id)
+        for rollout_id in ("my:session", "my/session", "my@session")
+    }
+    assert len(mapped) == 3
+
+
+def test_to_file_safe_rollout_id_stays_within_the_file_safe_length_limit() -> None:
+    mapped = to_file_safe_rollout_id("x" * 200 + ":session")
+    assert len(mapped) <= 128
+    assert _validate_rollout_id(mapped) == mapped
+
+
+@pytest.mark.parametrize("session_id", ["my:session", "user@example", "org/team/session"])
+def test_sandbox_memory_rollout_id_maps_unsafe_session_id(session_id: str) -> None:
+    run_config = RunConfig(sandbox=SandboxRunConfig())
+    rollout_id = _sandbox_memory_rollout_id(
+        run_config=run_config,
+        conversation_id=None,
+        session=SQLiteSession(session_id),
+    )
+    assert rollout_id is not None
+    assert rollout_id == to_file_safe_rollout_id(session_id)
+    assert _validate_rollout_id(rollout_id) == rollout_id
+
+
+def test_sandbox_memory_rollout_id_keeps_file_safe_session_id_unchanged() -> None:
+    run_config = RunConfig(sandbox=SandboxRunConfig())
+    assert (
+        _sandbox_memory_rollout_id(
+            run_config=run_config,
+            conversation_id=None,
+            session=SQLiteSession("my-session"),
+        )
+        == "my-session"
+    )
+
+
+def test_sandbox_memory_rollout_id_maps_unsafe_conversation_id() -> None:
+    run_config = RunConfig(sandbox=SandboxRunConfig())
+    rollout_id = _sandbox_memory_rollout_id(
+        run_config=run_config,
+        conversation_id="conv:123",
+        session=None,
+    )
+    assert rollout_id is not None
+    assert rollout_id == to_file_safe_rollout_id("conv:123")
+    assert _validate_rollout_id(rollout_id) == rollout_id
+
+
+def test_sandbox_memory_rollout_id_is_none_without_sandbox_config() -> None:
+    assert (
+        _sandbox_memory_rollout_id(
+            run_config=RunConfig(),
+            conversation_id=None,
+            session=SQLiteSession("my:session"),
+        )
+        is None
+    )
 
 
 def _patch_update_call(call_id: str, path: str, text: str) -> Any:
@@ -1463,6 +1553,37 @@ async def test_sandbox_memory_groups_segments_by_sdk_session_until_close() -> No
         assert (root / "memories" / "MEMORY.md").read_text() == "joined entry\n"
     finally:
         await _cleanup_session(client, session, close=not closed)
+
+
+@pytest.mark.asyncio
+async def test_sandbox_memory_generates_rollout_for_unsafe_session_id() -> None:
+    client = FilesystemTestSandboxClient()
+    session = await client.create(manifest=Manifest())
+    memory = _memory_config()
+    agent = SandboxAgent(
+        name="worker",
+        model=ScriptedModel(steps=[[get_final_output_message("done")]]),
+        instructions="Worker.",
+        capabilities=[memory],
+    )
+    try:
+        result = await Runner.run(
+            agent,
+            "hello",
+            session=SQLiteSession("org/team/session"),
+            run_config=_run_config_for_session(session),
+        )
+        assert result.final_output == "done"
+
+        root = Path(session.state.manifest.root)
+        rollouts = sorted((root / "sessions").glob("*.jsonl"))
+        assert len(rollouts) == 1
+        expected_rollout_id = to_file_safe_rollout_id("org/team/session")
+        assert rollouts[0].name == f"{expected_rollout_id}.jsonl"
+        payload = json.loads(rollouts[0].read_text().splitlines()[0])
+        assert payload["rollout_id"] == expected_rollout_id
+    finally:
+        await _cleanup_session(client, session, close=False)
 
 
 @pytest.mark.asyncio

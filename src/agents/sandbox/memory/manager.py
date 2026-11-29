@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import posixpath
@@ -323,6 +324,28 @@ def _validate_rollout_id(rollout_id: str) -> str:
             "letters, numbers, '.', '_', or '-'."
         )
     return normalized_rollout_id
+
+
+def to_file_safe_rollout_id(rollout_id: str) -> str:
+    """Map a rollout ID to a file-safe ID, keeping file-safe IDs unchanged.
+
+    Rollout IDs are derived from user-controlled values such as session IDs, which
+    may contain characters that are not allowed in the rollout file name (for
+    example ":", "@" or "/"). Such IDs are mapped to a stable, readable prefix
+    derived from the original ID plus a short hash of the full original ID, so the
+    same ID always maps to the same rollout file and distinct IDs do not collide.
+    """
+
+    candidate = rollout_id.strip()
+    if _ROLLOUT_ID_RE.fullmatch(candidate):
+        return candidate
+    digest = hashlib.sha256(rollout_id.encode("utf-8")).hexdigest()[:16]
+    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", candidate).strip("._-")
+    if not sanitized or not sanitized[0].isalnum():
+        sanitized = "rollout"
+    max_prefix_length = 128 - len(digest) - 1
+    prefix = sanitized[:max_prefix_length].rstrip("._-") or "rollout"
+    return f"{prefix}-{digest}"
 
 
 def _rollout_file_name_for_rollout_id(rollout_id: str) -> str:
